@@ -14,39 +14,61 @@ const app = express();
 const server = http.createServer(app);
 
 const PORT = process.env.PORT || 5000;
-const FRONTEND_ORIGIN = process.env.FRONTEND_URL || 'http://localhost:3000';
 
-app.use(cors({ origin: FRONTEND_ORIGIN }));
+// Allowed origins for CORS
+const allowedOrigins = [
+  'http://localhost:3000', // local dev
+  'https://tranquil-shortbread-66b8e3.netlify.app' // Netlify frontend
+];
+
+// CORS middleware
+app.use(cors({
+  origin: function(origin, callback){
+    // allow requests with no origin (like Postman or server-to-server)
+    if(!origin) return callback(null, true);
+    if(allowedOrigins.indexOf(origin) === -1){
+      const msg = 'The CORS policy for this site does not allow access from the specified Origin.';
+      return callback(new Error(msg), false);
+    }
+    return callback(null, true);
+  },
+  credentials: true
+}));
+
 app.use(express.json());
 app.use('/api/meetings', meetingsRoutes);
 app.use('/api/schedule', scheduleRoutes);
+
+// Connect to MongoDB
 connectDB(process.env.MONGODB_URI);
+
+// Socket.IO server with CORS
 const io = new Server(server, {
   cors: {
-    origin: FRONTEND_ORIGIN,
-    methods: ['GET', 'POST']
+    origin: allowedOrigins,
+    methods: ['GET', 'POST'],
+    credentials: true
   }
 });
+
 const meetingsMap = new Map();
 
 io.on('connection', (socket) => {
   console.log('socket connected', socket.id);
+
   socket.on('join-room', async ({ meetingId, userName }) => {
     console.log(`${userName} joining ${meetingId}`);
     socket.join(meetingId);
 
-    // add to meetingsMap
     if (!meetingsMap.has(meetingId)) meetingsMap.set(meetingId, new Map());
     meetingsMap.get(meetingId).set(socket.id, { socketId: socket.id, userName });
 
-    // notify existing participants about new user (so they can create offer)
     socket.to(meetingId).emit('user-joined', { socketId: socket.id, userName });
 
-    // reply with list of existing participants (so new user can create offers to them)
-    const participants = Array.from(meetingsMap.get(meetingId).values()).filter(p => p.socketId !== socket.id);
+    const participants = Array.from(meetingsMap.get(meetingId).values())
+      .filter(p => p.socketId !== socket.id);
     socket.emit('joined-success', { participants });
 
-    // update DB meeting participants (best-effort)
     try {
       await Meeting.updateOne(
         { meetingId },
@@ -56,36 +78,26 @@ io.on('connection', (socket) => {
     } catch (e) { console.error('DB update error join', e); }
   });
 
-  // signaling: offer, answer, ice-candidate
-  // forward to targetSocketId
   socket.on('signal', ({ to, from, data, type }) => {
-    // type can be 'offer'|'answer'|'ice-candidate'
     if (!to) return;
     io.to(to).emit('signal', { from, data, type });
   });
 
-  // chat message broadcast within meeting
-  // { meetingId, senderName, text }
-  
-socket.on('chat-message', async ({ meetingId, sender, message }) => {
-  // broadcast to everyone in room
-  io.in(meetingId).emit('chat-message', { sender, message, createdAt: new Date() });
+  socket.on('chat-message', async ({ meetingId, sender, message }) => {
+    io.in(meetingId).emit('chat-message', { sender, message, createdAt: new Date() });
+    try {
+      const Message = require('./models/Message');
+      const msg = new Message({ meetingId, senderName: sender, text: message });
+      await msg.save();
+      await Meeting.updateOne(
+        { meetingId },
+        { $push: { messages: { senderName: sender, text: message } } }
+      );
+    } catch (e) {
+      console.error('Error saving chat message', e);
+    }
+  });
 
-  // persist in DB
-  try {
-    const Message = require('./models/Message');
-    const msg = new Message({ meetingId, senderName: sender, text: message });
-    await msg.save();
-    await Meeting.updateOne(
-      { meetingId },
-      { $push: { messages: { senderName: sender, text: message } } }
-    );
-  } catch (e) {
-    console.error('Error saving chat message', e);
-  }
-});
-
-  // screen-share events, mute/unmute notifications can be simple broadcasts
   socket.on('toggle-audio', ({ meetingId, socketId, muted }) => {
     socket.to(meetingId).emit('toggle-audio', { socketId, muted });
   });
@@ -94,22 +106,18 @@ socket.on('chat-message', async ({ meetingId, sender, message }) => {
     socket.to(meetingId).emit('toggle-video', { socketId, videoOn });
   });
 
-  // leave room
   socket.on('leave-room', ({ meetingId, userName }) => {
     socket.leave(meetingId);
     const map = meetingsMap.get(meetingId);
     if (map) {
       map.delete(socket.id);
       socket.to(meetingId).emit('user-left', { socketId: socket.id, userName });
-      if (map.size === 0) {
-        meetingsMap.delete(meetingId);
-      }
+      if (map.size === 0) meetingsMap.delete(meetingId);
     }
   });
 
   socket.on('disconnect', () => {
     console.log('socket disconnected', socket.id);
-    // find which meeting(s) this socket was in and notify others
     for (const [meetingId, map] of meetingsMap.entries()) {
       if (map.has(socket.id)) {
         const info = map.get(socket.id);
@@ -119,6 +127,11 @@ socket.on('chat-message', async ({ meetingId, sender, message }) => {
       }
     }
   });
+});
+
+// Optional root route to test backend
+app.get('/', (req, res) => {
+  res.send('Backend is running!');
 });
 
 server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
